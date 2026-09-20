@@ -71,10 +71,11 @@ type NoteLog struct {
 // same JSON object as Logs/totals — the client sees one flat object.
 type NoteDetail struct {
 	Note
-	Logs               []NoteLog `json:"logs"`
-	TotalInterestPaid  float64   `json:"total_interest_paid"`
-	TotalPrincipalPaid float64   `json:"total_principal_paid"`
-	PrincipalRemaining float64   `json:"principal_remaining"`
+	Logs                []NoteLog `json:"logs"`
+	TotalInterestPaid   float64   `json:"total_interest_paid"`
+	TotalPrincipalPaid  float64   `json:"total_principal_paid"`
+	PrincipalRemaining  float64   `json:"principal_remaining"`
+	InterestEarnedSoFar float64   `json:"interest_earned_so_far"`
 }
 
 type noteFields struct {
@@ -446,12 +447,30 @@ func (a *app) noteDetailHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	outstanding := n.PrincipalAmount - totalPrincipal
+	if outstanding < 0 {
+		outstanding = 0
+	}
+
+	// Interest accrues from note_date up to today — or, once the note is
+	// marked completed, it freezes as of that completion date instead of
+	// continuing to grow on a settled loan.
+	accrualEnd := time.Now().UTC().Truncate(24 * time.Hour)
+	if completedAt.Valid {
+		accrualEnd = completedAt.Time.UTC().Truncate(24 * time.Hour)
+	}
+	daysElapsed := accrualEnd.Sub(noteDate).Hours() / 24
+	if daysElapsed < 0 {
+		daysElapsed = 0
+	}
+
 	detail := NoteDetail{
-		Note:               n,
-		Logs:               logs,
-		TotalInterestPaid:  totalInterest,
-		TotalPrincipalPaid: totalPrincipal,
-		PrincipalRemaining: n.PrincipalAmount - totalPrincipal,
+		Note:                n,
+		Logs:                logs,
+		TotalInterestPaid:   totalInterest,
+		TotalPrincipalPaid:  totalPrincipal,
+		PrincipalRemaining:  outstanding,
+		InterestEarnedSoFar: outstanding * dailyInterestRate(n.InterestType, n.InterestRate) * daysElapsed,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
