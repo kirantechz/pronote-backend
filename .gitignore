@@ -1,0 +1,6 @@
+.env
+pronote-keeper
+tmp/
+*.db
+*.db-wal
+*.db-shm
