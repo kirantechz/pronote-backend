@@ -464,13 +464,20 @@ func (a *app) noteDetailHandler(w http.ResponseWriter, r *http.Request) {
 		daysElapsed = 0
 	}
 
+	// interest_earned_so_far is what's accrued minus what's already been
+	// paid against it — not a raw cumulative total.
+	interestEarned := outstanding*dailyInterestRate(n.InterestType, n.InterestRate)*daysElapsed - totalInterest
+	if interestEarned < 0 {
+		interestEarned = 0
+	}
+
 	detail := NoteDetail{
 		Note:                n,
 		Logs:                logs,
 		TotalInterestPaid:   totalInterest,
 		TotalPrincipalPaid:  totalPrincipal,
 		PrincipalRemaining:  outstanding,
-		InterestEarnedSoFar: outstanding * dailyInterestRate(n.InterestType, n.InterestRate) * daysElapsed,
+		InterestEarnedSoFar: interestEarned,
 	}
 
 	w.Header().Set("Content-Type", "application/json")

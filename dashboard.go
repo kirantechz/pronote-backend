@@ -45,7 +45,8 @@ func (a *app) dashboardHandler(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := a.db.QueryContext(r.Context(),
 		`SELECT n.principal_amount, n.interest_rate, n.interest_type, n.note_date,
-			COALESCE(SUM(l.amount) FILTER (WHERE l.log_type = 'payment' AND l.payment_type = 'principal'), 0) AS principal_paid
+			COALESCE(SUM(l.amount) FILTER (WHERE l.log_type = 'payment' AND l.payment_type = 'principal'), 0) AS principal_paid,
+			COALESCE(SUM(l.amount) FILTER (WHERE l.log_type = 'payment' AND l.payment_type = 'interest'), 0) AS interest_paid
 		 FROM notes n
 		 LEFT JOIN note_logs l ON l.note_id = n.id
 		 WHERE n.user_id = $1 AND n.is_completed = false
@@ -69,8 +70,9 @@ func (a *app) dashboardHandler(w http.ResponseWriter, r *http.Request) {
 			interestType    string
 			noteDate        time.Time
 			principalPaid   float64
+			interestPaid    float64
 		)
-		if err := rows.Scan(&principalAmount, &interestRate, &interestType, &noteDate, &principalPaid); err != nil {
+		if err := rows.Scan(&principalAmount, &interestRate, &interestType, &noteDate, &principalPaid, &interestPaid); err != nil {
 			log.Printf("scan dashboard bond: %v", err)
 			http.Error(w, "failed to load dashboard", http.StatusInternalServerError)
 			return
@@ -86,8 +88,16 @@ func (a *app) dashboardHandler(w http.ResponseWriter, r *http.Request) {
 			daysElapsed = 0
 		}
 
+		// Net out interest already paid on this note, so a bond that's been
+		// kept current doesn't inflate the total with interest that's no
+		// longer actually owed.
+		interestEarned := outstanding*dailyInterestRate(interestType, interestRate)*daysElapsed - interestPaid
+		if interestEarned < 0 {
+			interestEarned = 0
+		}
+
 		summary.OutstandingPrincipal += outstanding
-		summary.InterestEarnedSoFar += outstanding * dailyInterestRate(interestType, interestRate) * daysElapsed
+		summary.InterestEarnedSoFar += interestEarned
 		summary.ActiveBondCount++
 	}
 	if err := rows.Err(); err != nil {
