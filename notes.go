@@ -301,7 +301,7 @@ func (a *app) notesListHandler(w http.ResponseWriter, r *http.Request) {
 			(bond_image IS NOT NULL) AS has_image, is_completed, completed_at, created_at, updated_at
 		 FROM notes
 		 WHERE user_id = $1
-		 ORDER BY id DESC`,
+		 ORDER BY is_completed ASC, id DESC`,
 		userID,
 	)
 	if err != nil {
