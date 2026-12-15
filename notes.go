@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,51 @@ var allowedInterestTypes = map[string]bool{
 	"percentage":          true,
 }
 
+// allowedMembers lists the people a note can belong to, in canonical order.
+var allowedMembers = []string{"Kiran", "Vinay", "Dad"}
+
+// parseMembers validates submitted member names, drops duplicates and returns
+// them in canonical order. The result is never nil. A non-empty message means
+// a value was not one of allowedMembers.
+func parseMembers(values []string) ([]string, string) {
+	selected := map[string]bool{}
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		known := false
+		for _, m := range allowedMembers {
+			if m == v {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return nil, "members must be any of Kiran, Vinay, Dad"
+		}
+		selected[v] = true
+	}
+	members := []string{}
+	for _, m := range allowedMembers {
+		if selected[m] {
+			members = append(members, m)
+		}
+	}
+	return members, ""
+}
+
+// scanMembers decodes the JSON produced by to_json(members) into a non-nil slice.
+func scanMembers(raw []byte) []string {
+	members := []string{}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &members); err != nil || members == nil {
+			return []string{}
+		}
+	}
+	return members
+}
+
 var allowedImageTypes = map[string]bool{
 	"image/jpeg": true,
 	"image/png":  true,
@@ -37,21 +83,22 @@ var allowedPaymentTypes = map[string]bool{
 }
 
 type Note struct {
-	ID              int64   `json:"id"`
-	BorrowerName    string  `json:"borrower_name"`
-	BorrowerPhone   string  `json:"borrower_phone"`
-	WitnessName     string  `json:"witness_name"`
-	WitnessPhone    string  `json:"witness_phone"`
-	PrincipalAmount float64 `json:"principal_amount"`
-	InterestRate    float64 `json:"interest_rate"`
-	InterestType    string  `json:"interest_type"`
-	NoteDate        string  `json:"note_date"`
-	Description     string  `json:"description"`
-	HasImage        bool    `json:"has_image"`
-	IsCompleted     bool    `json:"is_completed"`
-	CompletedAt     *string `json:"completed_at"`
-	CreatedAt       string  `json:"created_at"`
-	UpdatedAt       string  `json:"updated_at"`
+	ID              int64    `json:"id"`
+	BorrowerName    string   `json:"borrower_name"`
+	BorrowerPhone   string   `json:"borrower_phone"`
+	WitnessName     string   `json:"witness_name"`
+	WitnessPhone    string   `json:"witness_phone"`
+	PrincipalAmount float64  `json:"principal_amount"`
+	InterestRate    float64  `json:"interest_rate"`
+	InterestType    string   `json:"interest_type"`
+	NoteDate        string   `json:"note_date"`
+	Description     string   `json:"description"`
+	Members         []string `json:"members"`
+	HasImage        bool     `json:"has_image"`
+	IsCompleted     bool     `json:"is_completed"`
+	CompletedAt     *string  `json:"completed_at"`
+	CreatedAt       string   `json:"created_at"`
+	UpdatedAt       string   `json:"updated_at"`
 }
 
 // NoteLog is a single row in the unified activity feed for a note: either a
@@ -88,6 +135,7 @@ type noteFields struct {
 	InterestType    string
 	NoteDate        time.Time
 	Description     string
+	Members         []string
 }
 
 // parseNoteFields reads and validates the shared create/update form fields.
@@ -127,6 +175,12 @@ func parseNoteFields(r *http.Request) (noteFields, string) {
 	}
 	f.NoteDate = noteDate
 
+	members, errMsg := parseMembers(r.Form["members"])
+	if errMsg != "" {
+		return f, errMsg
+	}
+	f.Members = members
+
 	return f, ""
 }
 
@@ -140,6 +194,13 @@ func (a *app) logNoteEvent(noteID int64, logType, detail string) {
 	); err != nil {
 		log.Printf("log note event (note %d, %s): %v", noteID, logType, err)
 	}
+}
+
+func joinMembers(m []string) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	return strings.Join(m, ", ")
 }
 
 // diffNoteFields builds a human-readable summary of what changed between two
@@ -173,6 +234,9 @@ func diffNoteFields(old, new noteFields, imageReplaced bool) string {
 	}
 	if old.Description != new.Description {
 		parts = append(parts, "description updated")
+	}
+	if !slices.Equal(old.Members, new.Members) {
+		parts = append(parts, fmt.Sprintf("members: %s → %s", joinMembers(old.Members), joinMembers(new.Members)))
 	}
 	if imageReplaced {
 		parts = append(parts, "bond image updated")
@@ -250,12 +314,12 @@ func (a *app) notesCreateHandler(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO notes (
 			user_id, borrower_name, borrower_phone, witness_name, witness_phone,
 			principal_amount, interest_rate, interest_type, note_date, description,
-			bond_image, bond_image_type
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			bond_image, bond_image_type, members
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, created_at`,
 		userID, fields.BorrowerName, fields.BorrowerPhone, fields.WitnessName, fields.WitnessPhone,
 		fields.PrincipalAmount, fields.InterestRate, fields.InterestType, fields.NoteDate, fields.Description,
-		nullableBytes(imageBytes), nullableString(imageType),
+		nullableBytes(imageBytes), nullableString(imageType), fields.Members,
 	).Scan(&id, &createdAt)
 	if err != nil {
 		log.Printf("create note: %v", err)
@@ -275,6 +339,7 @@ func (a *app) notesCreateHandler(w http.ResponseWriter, r *http.Request) {
 		InterestType:    fields.InterestType,
 		NoteDate:        fields.NoteDate.Format(dateLayout),
 		Description:     fields.Description,
+		Members:         fields.Members,
 		HasImage:        len(imageBytes) > 0,
 		CreatedAt:       createdAt.Format(time.RFC3339),
 		UpdatedAt:       createdAt.Format(time.RFC3339),
@@ -298,7 +363,8 @@ func (a *app) notesListHandler(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.QueryContext(r.Context(),
 		`SELECT id, borrower_name, borrower_phone, witness_name, witness_phone,
 			principal_amount, interest_rate, interest_type, note_date, description,
-			(bond_image IS NOT NULL) AS has_image, is_completed, completed_at, created_at, updated_at
+			(bond_image IS NOT NULL) AS has_image, is_completed, completed_at, created_at, updated_at,
+			to_json(members)
 		 FROM notes
 		 WHERE user_id = $1
 		 ORDER BY is_completed ASC, id DESC`,
@@ -319,11 +385,12 @@ func (a *app) notesListHandler(w http.ResponseWriter, r *http.Request) {
 			completedAt sql.NullTime
 			createdAt   time.Time
 			updatedAt   time.Time
+			membersJSON []byte
 		)
 		if err := rows.Scan(
 			&n.ID, &n.BorrowerName, &n.BorrowerPhone, &n.WitnessName, &n.WitnessPhone,
 			&n.PrincipalAmount, &n.InterestRate, &n.InterestType, &noteDate, &n.Description,
-			&n.HasImage, &n.IsCompleted, &completedAt, &createdAt, &updatedAt,
+			&n.HasImage, &n.IsCompleted, &completedAt, &createdAt, &updatedAt, &membersJSON,
 		); err != nil {
 			log.Printf("scan note: %v", err)
 			http.Error(w, "failed to fetch notes", http.StatusInternalServerError)
@@ -332,6 +399,7 @@ func (a *app) notesListHandler(w http.ResponseWriter, r *http.Request) {
 		n.NoteDate = noteDate.Format(dateLayout)
 		n.CreatedAt = createdAt.Format(time.RFC3339)
 		n.UpdatedAt = updatedAt.Format(time.RFC3339)
+		n.Members = scanMembers(membersJSON)
 		if completedAt.Valid {
 			s := completedAt.Time.Format(time.RFC3339)
 			n.CompletedAt = &s
@@ -366,17 +434,19 @@ func (a *app) noteDetailHandler(w http.ResponseWriter, r *http.Request) {
 		completedAt sql.NullTime
 		createdAt   time.Time
 		updatedAt   time.Time
+		membersJSON []byte
 	)
 	err = a.db.QueryRowContext(r.Context(),
 		`SELECT id, borrower_name, borrower_phone, witness_name, witness_phone,
 			principal_amount, interest_rate, interest_type, note_date, description,
-			(bond_image IS NOT NULL) AS has_image, is_completed, completed_at, created_at, updated_at
+			(bond_image IS NOT NULL) AS has_image, is_completed, completed_at, created_at, updated_at,
+			to_json(members)
 		 FROM notes WHERE id = $1 AND user_id = $2`,
 		noteID, userID,
 	).Scan(
 		&n.ID, &n.BorrowerName, &n.BorrowerPhone, &n.WitnessName, &n.WitnessPhone,
 		&n.PrincipalAmount, &n.InterestRate, &n.InterestType, &noteDate, &n.Description,
-		&n.HasImage, &n.IsCompleted, &completedAt, &createdAt, &updatedAt,
+		&n.HasImage, &n.IsCompleted, &completedAt, &createdAt, &updatedAt, &membersJSON,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -387,6 +457,7 @@ func (a *app) noteDetailHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to fetch note", http.StatusInternalServerError)
 		return
 	}
+	n.Members = scanMembers(membersJSON)
 	n.NoteDate = noteDate.Format(dateLayout)
 	n.CreatedAt = createdAt.Format(time.RFC3339)
 	n.UpdatedAt = updatedAt.Format(time.RFC3339)
@@ -517,17 +588,20 @@ func (a *app) noteUpdateHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		old         noteFields
-		oldNoteDate time.Time
+		old            noteFields
+		oldNoteDate    time.Time
+		oldMembersJSON []byte
 	)
 	err = a.db.QueryRowContext(r.Context(),
 		`SELECT borrower_name, borrower_phone, witness_name, witness_phone,
-			principal_amount, interest_rate, interest_type, note_date, description
+			principal_amount, interest_rate, interest_type, note_date, description,
+			to_json(members)
 		 FROM notes WHERE id = $1 AND user_id = $2`,
 		noteID, userID,
 	).Scan(
 		&old.BorrowerName, &old.BorrowerPhone, &old.WitnessName, &old.WitnessPhone,
 		&old.PrincipalAmount, &old.InterestRate, &old.InterestType, &oldNoteDate, &old.Description,
+		&oldMembersJSON,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -539,6 +613,7 @@ func (a *app) noteUpdateHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old.NoteDate = oldNoteDate
+	old.Members = scanMembers(oldMembersJSON)
 
 	var res sql.Result
 	if len(imageBytes) > 0 {
@@ -546,22 +621,22 @@ func (a *app) noteUpdateHandler(w http.ResponseWriter, r *http.Request) {
 			`UPDATE notes SET
 				borrower_name = $1, borrower_phone = $2, witness_name = $3, witness_phone = $4,
 				principal_amount = $5, interest_rate = $6, interest_type = $7, note_date = $8,
-				description = $9, bond_image = $10, bond_image_type = $11, updated_at = now()
-			 WHERE id = $12 AND user_id = $13`,
+				description = $9, bond_image = $10, bond_image_type = $11, members = $12, updated_at = now()
+			 WHERE id = $13 AND user_id = $14`,
 			fields.BorrowerName, fields.BorrowerPhone, fields.WitnessName, fields.WitnessPhone,
 			fields.PrincipalAmount, fields.InterestRate, fields.InterestType, fields.NoteDate,
-			fields.Description, imageBytes, imageType, noteID, userID,
+			fields.Description, imageBytes, imageType, fields.Members, noteID, userID,
 		)
 	} else {
 		res, err = a.db.ExecContext(r.Context(),
 			`UPDATE notes SET
 				borrower_name = $1, borrower_phone = $2, witness_name = $3, witness_phone = $4,
 				principal_amount = $5, interest_rate = $6, interest_type = $7, note_date = $8,
-				description = $9, updated_at = now()
-			 WHERE id = $10 AND user_id = $11`,
+				description = $9, members = $10, updated_at = now()
+			 WHERE id = $11 AND user_id = $12`,
 			fields.BorrowerName, fields.BorrowerPhone, fields.WitnessName, fields.WitnessPhone,
 			fields.PrincipalAmount, fields.InterestRate, fields.InterestType, fields.NoteDate,
-			fields.Description, noteID, userID,
+			fields.Description, fields.Members, noteID, userID,
 		)
 	}
 	if err != nil {
